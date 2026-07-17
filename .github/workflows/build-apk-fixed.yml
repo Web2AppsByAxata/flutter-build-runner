@@ -136,6 +136,43 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
+      # Menjamin ada binary `gradle` di runner, terlepas dari image berubah
+      # atau tidak. Dipakai untuk generate ulang Gradle Wrapper yang hilang.
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # PENYEBAB UTAMA error "Could not find or load main class
+      # org.gradle.wrapper.GradleWrapperMain": file gradlew/gradlew.bat
+      # dan/atau gradle/wrapper/gradle-wrapper.jar tidak ikut ter-zip atau
+      # memang tidak pernah ada di project sumber (umum terjadi kalau zip
+      # diambil dari "Download ZIP" GitHub, atau dari template generator
+      # yang tidak menyertakan file wrapper). Step ini generate ulang
+      # wrapper secara otomatis kalau hilang/rusak, jadi build tidak akan
+      # gagal lagi karena ini.
+      - name: Perbaiki Gradle Wrapper - Flutter (folder android)
+        if: needs.prepare.outputs.type == 'flutter'
+        working-directory: ${{ needs.prepare.outputs.dir }}/android
+        run: |
+          set -euo pipefail
+          NEED_FIX=0
+          [ -f "gradlew" ] || NEED_FIX=1
+          [ -f "gradle/wrapper/gradle-wrapper.jar" ] || NEED_FIX=1
+
+          if [ "$NEED_FIX" -eq 1 ]; then
+            VER="8.9"
+            if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+              FOUND=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/gradle-//') || true
+              [ -n "${FOUND:-}" ] && VER="$FOUND"
+            fi
+            echo "::warning::Gradle Wrapper tidak lengkap di android/, generate ulang pakai Gradle $VER"
+            gradle wrapper --gradle-version "$VER" --distribution-type all
+          fi
+
+          chmod +x gradlew
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          echo "Gradle Wrapper OK."
+
       - name: Setup Flutter
         if: needs.prepare.outputs.type == 'flutter'
         uses: subosito/flutter-action@v2
@@ -158,6 +195,30 @@ jobs:
         if: needs.prepare.outputs.type == 'flutter' && github.event.inputs.build_type != 'debug'
         working-directory: ${{ needs.prepare.outputs.dir }}
         run: flutter build apk --release --no-tree-shake-icons
+
+      - name: Perbaiki Gradle Wrapper - Native
+        if: needs.prepare.outputs.type == 'native'
+        working-directory: ${{ needs.prepare.outputs.dir }}
+        run: |
+          set -euo pipefail
+          NEED_FIX=0
+          [ -f "gradlew" ] || NEED_FIX=1
+          [ -f "gradle/wrapper/gradle-wrapper.jar" ] || NEED_FIX=1
+
+          if [ "$NEED_FIX" -eq 1 ]; then
+            VER="8.9"
+            if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+              FOUND=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/gradle-//') || true
+              [ -n "${FOUND:-}" ] && VER="$FOUND"
+            fi
+            echo "::warning::Gradle Wrapper tidak lengkap, generate ulang pakai Gradle $VER"
+            gradle wrapper --gradle-version "$VER" --distribution-type all
+          fi
+
+          chmod +x gradlew
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          echo "Gradle Wrapper OK."
 
       - name: Build APK - Native Gradle (debug)
         if: needs.prepare.outputs.type == 'native' && github.event.inputs.build_type == 'debug'
