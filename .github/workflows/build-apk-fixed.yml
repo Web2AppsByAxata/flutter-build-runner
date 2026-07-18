@@ -161,13 +161,39 @@ jobs:
         if: needs.prepare.outputs.type == 'native'
         run: yes | sdkmanager --licenses || true
 
-      # Tulis local.properties dengan sdk.dir eksplisit, jaga-jaga kalau
-      # project native belum punya file ini (gradlew Android butuh tahu
-      # lokasi SDK, biasanya lewat local.properties atau ANDROID_HOME).
+      # ✅ FIX: Tulis local.properties dengan deteksi otomatis path yang benar
+      # Masalah lama: local.properties dibuat di path yang salah, sehingga
+      # settings.gradle tidak bisa menemukannya.
+      # Solusi: Deteksi apakah gradlew ada di root atau di subdirectory android/,
+      # lalu buat local.properties di folder yang tepat.
       - name: Tulis local.properties (native only)
         if: needs.prepare.outputs.type == 'native'
-        working-directory: ${{ needs.prepare.outputs.dir }}
-        run: echo "sdk.dir=$ANDROID_HOME" > local.properties
+        run: |
+          set -euo pipefail
+          
+          WORK_DIR="${{ needs.prepare.outputs.dir }}"
+          LOCAL_PROPS=""
+          
+          # Cek apakah gradlew ada di root directory
+          if [ -f "$WORK_DIR/gradlew" ]; then
+            LOCAL_PROPS="$WORK_DIR/local.properties"
+            echo "ℹ️  gradlew ditemukan di root: $WORK_DIR"
+          # Cek apakah gradlew ada di subdirectory android/
+          elif [ -f "$WORK_DIR/android/gradlew" ]; then
+            LOCAL_PROPS="$WORK_DIR/android/local.properties"
+            echo "ℹ️  gradlew ditemukan di subdirectory: $WORK_DIR/android"
+          else
+            echo "::error::gradlew tidak ditemukan di $WORK_DIR atau $WORK_DIR/android/"
+            echo "::error::Pastikan project ZIP berisi gradlew yang valid"
+            exit 1
+          fi
+          
+          # Buat local.properties dengan SDK path
+          echo "sdk.dir=$ANDROID_HOME" > "$LOCAL_PROPS"
+          echo "✓ Created: $LOCAL_PROPS"
+          echo ""
+          echo "=== Isi local.properties ==="
+          cat "$LOCAL_PROPS"
 
       # FIX: Ensure gradle-wrapper.jar exists - regenerate jika hilang
       # Masalah: gradle-wrapper.jar sering di-gitignore dan tidak ter-include
