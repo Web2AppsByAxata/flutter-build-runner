@@ -141,14 +141,193 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      # PENYEBAB UTAMA error "Could not find or load main class
+      - name: Setup Flutter
+        if: needs.prepare.outputs.type == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ matrix.flutter_version != 'stable' && matrix.flutter_version || '' }}
+          cache: true
+
+      # PENYEBAB UTAMA error "Your app is using an unsupported Gradle
+      # project": folder android/ project yang di-upload dibuat dengan
+      # Flutter versi lama (imperative "apply plugin:", tanpa blok
+      # "plugins {}" di settings.gradle, tanpa "namespace" di app/build.gradle,
+      # dll) sehingga tidak dikenali lagi oleh tooling Flutter versi baru.
+      #
+      # Step ini otomatis MENDETEKSI apakah folder android/ sudah format
+      # modern atau belum. Kalau belum, dia:
+      #   1. Menyimpan hal-hal yang custom dari project lama (applicationId,
+      #      permission tambahan di AndroidManifest, signingConfig, plugin
+      #      Gradle tambahan seperti google-services, file google-services.json).
+      #   2. Menjalankan `flutter create --platforms=android .` untuk
+      #      menghasilkan folder android/ baru yang formatnya dijamin cocok
+      #      dengan Flutter versi yang dipakai build ini.
+      #   3. Menyuntikkan kembali hal-hal custom dari langkah 1 ke file
+      #      android/ yang baru.
+      #
+      # Catatan: ini best-effort. Kalau project punya modifikasi native yang
+      # sangat spesifik (native code kompleks di MainActivity, custom Gradle
+      # module lain, dsb), tetap disarankan migrasi manual mengikuti pesan
+      # error aslinya.
+      - name: Migrasi folder android/ ke format modern (kalau perlu)
+        if: needs.prepare.outputs.type == 'flutter'
+        working-directory: ${{ needs.prepare.outputs.dir }}
+        run: |
+          set -euo pipefail
+
+          NEEDS_MIGRATION=0
+          if [ ! -f "android/settings.gradle" ] && [ ! -f "android/settings.gradle.kts" ]; then
+            NEEDS_MIGRATION=1
+          elif ! grep -q "dev.flutter.flutter-plugin-loader" android/settings.gradle android/settings.gradle.kts 2>/dev/null; then
+            NEEDS_MIGRATION=1
+          fi
+          if ! grep -rq "dev.flutter.flutter-gradle-plugin" android/app/build.gradle android/app/build.gradle.kts 2>/dev/null; then
+            NEEDS_MIGRATION=1
+          fi
+
+          if [ "$NEEDS_MIGRATION" -eq 0 ]; then
+            echo "Folder android/ sudah format modern, tidak perlu migrasi."
+            exit 0
+          fi
+
+          echo "::warning::Folder android/ pakai format lama, melakukan migrasi otomatis..."
+
+          APP_GRADLE="android/app/build.gradle"
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+
+          # ── 1. Simpan hal-hal custom dari android/ lama ──────────────────
+          OLD_APP_ID=$(grep -oE 'applicationId\s+"[^"]+"' "$APP_GRADLE" 2>/dev/null | head -n1 | grep -oE '"[^"]+"' | tr -d '"' || true)
+          OLD_MIN_SDK=$(grep -oE 'minSdkVersion\s+[0-9]+|minSdk\s+[0-9]+' "$APP_GRADLE" 2>/dev/null | head -n1 | grep -oE '[0-9]+' || true)
+
+          # Blok signingConfigs { ... } (kalau ada keystore custom)
+          SIGNING_BLOCK=""
+          if grep -q "signingConfigs" "$APP_GRADLE" 2>/dev/null; then
+            SIGNING_BLOCK=$(awk '/signingConfigs *{/,0' "$APP_GRADLE" | awk '
+              BEGIN{depth=0; started=0}
+              {
+                if ($0 ~ /signingConfigs *{/ && started==0) {started=1}
+                if (started==1) {
+                  n=gsub(/{/,"{"); depth+=n
+                  n=gsub(/}/,"}"); depth-=n
+                  print
+                  if (depth==0) exit
+                }
+              }')
+          fi
+
+          # Permission & meta-data tambahan di AndroidManifest lama (baris di
+          # dalam <manifest> tapi di luar <application>...</application> yang
+          # generate ulang biasanya cuma <uses-permission>/<uses-feature>/<queries>)
+          EXTRA_MANIFEST_LINES=""
+          if [ -f "$MANIFEST" ]; then
+            EXTRA_MANIFEST_LINES=$(grep -E "<uses-permission|<uses-feature" "$MANIFEST" || true)
+          fi
+
+          # File google-services.json (Firebase) kalau ada, plus deteksi plugin-nya
+          HAS_GOOGLE_SERVICES=0
+          if [ -f "android/app/google-services.json" ]; then
+            HAS_GOOGLE_SERVICES=1
+            cp "android/app/google-services.json" /tmp/google-services.json.bak
+          fi
+
+          # Dependency tambahan custom di dalam blok dependencies { ... }
+          # (baris implementation/api yang BUKAN kotlin-stdlib bawaan template)
+          EXTRA_DEPS=""
+          if [ -f "$APP_GRADLE" ]; then
+            EXTRA_DEPS=$(awk '/^dependencies *{/,/^}/' "$APP_GRADLE" \
+              | grep -E "implementation|api " \
+              | grep -v "kotlin-stdlib" || true)
+          fi
+
+          # Simpan applicationId versi kotlin package-nya juga (buat referensi manual kalau perlu)
+          OLD_NAMESPACE=$(grep -oE 'namespace\s+"[^"]+"' "$APP_GRADLE" 2>/dev/null | head -n1 | grep -oE '"[^"]+"' | tr -d '"' || true)
+
+          echo "applicationId lama : ${OLD_APP_ID:-<tidak ketemu>}"
+          echo "namespace lama     : ${OLD_NAMESPACE:-<tidak ketemu>}"
+          echo "minSdk lama        : ${OLD_MIN_SDK:-<tidak ketemu>}"
+          echo "ada signingConfigs : $([ -n "$SIGNING_BLOCK" ] && echo yes || echo no)"
+          echo "ada google-services: $([ "$HAS_GOOGLE_SERVICES" -eq 1 ] && echo yes || echo no)"
+
+          # ── 2. Backup lib/ + pubspec.yaml, regenerate folder android/ ────
+          rm -rf android
+          flutter create --platforms=android --org "com.rebuilt" . > /tmp/flutter_create.log 2>&1 || {
+            echo "::error::flutter create gagal generate ulang android/. Isi log:"
+            cat /tmp/flutter_create.log
+            exit 1
+          }
+
+          NEW_APP_GRADLE="android/app/build.gradle"
+          NEW_MANIFEST="android/app/src/main/AndroidManifest.xml"
+
+          # ── 3. Suntik kembali applicationId & namespace lama ─────────────
+          if [ -n "$OLD_APP_ID" ]; then
+            sed -i "s/applicationId \"[^\"]*\"/applicationId \"$OLD_APP_ID\"/" "$NEW_APP_GRADLE"
+            NS="${OLD_NAMESPACE:-$OLD_APP_ID}"
+            sed -i "s/namespace \"[^\"]*\"/namespace \"$NS\"/" "$NEW_APP_GRADLE"
+            echo "applicationId & namespace dikembalikan ke: $OLD_APP_ID"
+          else
+            echo "::warning::applicationId lama tidak ketemu, memakai default dari 'flutter create' (com.rebuilt.<nama_package>)."
+          fi
+
+          # ── 4. Suntik kembali minSdkVersion custom (kalau lebih tinggi dari default) ──
+          if [ -n "$OLD_MIN_SDK" ]; then
+            sed -i "s/minSdk[a-zA-Z]* [0-9]*/minSdk $OLD_MIN_SDK/" "$NEW_APP_GRADLE" || true
+          fi
+
+          # ── 5. Suntik kembali signingConfigs + pakai di buildTypes.release ──
+          # (pakai sed "r" untuk sisip file, bukan heredoc python, supaya
+          # indentasi block-scalar YAML step ini tidak ikut rusak)
+          if [ -n "$SIGNING_BLOCK" ]; then
+            printf '%s\n' "$SIGNING_BLOCK" > /tmp/signing_block.txt
+            sed -i "/android {/r /tmp/signing_block.txt" "$NEW_APP_GRADLE"
+            sed -i "s/signingConfig signingConfigs.debug/signingConfig signingConfigs.release/" "$NEW_APP_GRADLE"
+            echo "signingConfigs lama disuntik ulang, buildTypes.release diarahkan ke signingConfigs.release."
+          fi
+
+          # ── 6. Suntik kembali permission/feature tambahan di AndroidManifest ──
+          if [ -n "$EXTRA_MANIFEST_LINES" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              if ! grep -qF "$line" "$NEW_MANIFEST"; then
+                sed -i "s#</manifest>#    ${line}\n</manifest>#" "$NEW_MANIFEST"
+              fi
+            done <<< "$EXTRA_MANIFEST_LINES"
+            echo "Permission/feature tambahan dikembalikan ke AndroidManifest.xml baru."
+          fi
+
+          # ── 7. Restore google-services.json + plugin Firebase kalau ada ──
+          if [ "$HAS_GOOGLE_SERVICES" -eq 1 ]; then
+            cp /tmp/google-services.json.bak android/app/google-services.json
+            # Tambahkan plugin google-services ke settings.gradle & app/build.gradle
+            sed -i '/id "com.android.application" version/a\    id "com.google.gms.google-services" version "4.4.2" apply false' android/settings.gradle
+            sed -i '/id "dev.flutter.flutter-gradle-plugin"/a\    id "com.google.gms.google-services"' "$NEW_APP_GRADLE"
+            echo "google-services.json + plugin Google Services dikembalikan."
+          fi
+
+          # ── 8. Suntik kembali dependency custom tambahan ─────────────────
+          if [ -n "$EXTRA_DEPS" ]; then
+            TMP_DEPS_FILE=$(mktemp)
+            echo "$EXTRA_DEPS" > "$TMP_DEPS_FILE"
+            while IFS= read -r dep; do
+              [ -z "$dep" ] && continue
+              if ! grep -qF "$dep" "$NEW_APP_GRADLE"; then
+                sed -i "/^dependencies {/a\\    ${dep}" "$NEW_APP_GRADLE"
+              fi
+            done < "$TMP_DEPS_FILE"
+            rm -f "$TMP_DEPS_FILE"
+            echo "Dependency Gradle custom tambahan dikembalikan."
+          fi
+
+          echo "Migrasi folder android/ selesai."
+
+      # PENYEBAB LAIN error "Could not find or load main class
       # org.gradle.wrapper.GradleWrapperMain": file gradlew/gradlew.bat
       # dan/atau gradle/wrapper/gradle-wrapper.jar tidak ikut ter-zip atau
-      # memang tidak pernah ada di project sumber (umum terjadi kalau zip
-      # diambil dari "Download ZIP" GitHub, atau dari template generator
-      # yang tidak menyertakan file wrapper). Step ini generate ulang
-      # wrapper secara otomatis kalau hilang/rusak, jadi build tidak akan
-      # gagal lagi karena ini.
+      # memang tidak pernah ada di project sumber. Step ini generate ulang
+      # wrapper secara otomatis kalau hilang/rusak (berjalan lagi di sini,
+      # setelah migrasi di atas, supaya wrapper baru dari `flutter create`
+      # juga ikut divalidasi/diperbaiki kalau ada yang kurang).
       - name: Perbaiki Gradle Wrapper - Flutter (folder android)
         if: needs.prepare.outputs.type == 'flutter'
         working-directory: ${{ needs.prepare.outputs.dir }}/android
@@ -172,14 +351,6 @@ jobs:
           test -f gradlew
           test -f gradle/wrapper/gradle-wrapper.jar
           echo "Gradle Wrapper OK."
-
-      - name: Setup Flutter
-        if: needs.prepare.outputs.type == 'flutter'
-        uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
-          flutter-version: ${{ matrix.flutter_version != 'stable' && matrix.flutter_version || '' }}
-          cache: true
 
       - name: Flutter pub get
         if: needs.prepare.outputs.type == 'flutter'
