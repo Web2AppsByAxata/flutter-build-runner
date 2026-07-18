@@ -169,6 +169,50 @@ jobs:
         working-directory: ${{ needs.prepare.outputs.dir }}
         run: echo "sdk.dir=$ANDROID_HOME" > local.properties
 
+      # FIX: Ensure gradle-wrapper.jar exists - regenerate jika hilang
+      # Masalah: gradle-wrapper.jar sering di-gitignore dan tidak ter-include
+      # di dalam ZIP file dari release, sehingga gradlew tidak bisa berjalan.
+      - name: Ensure Gradle Wrapper JAR exists (native only)
+        if: needs.prepare.outputs.type == 'native'
+        working-directory: ${{ needs.prepare.outputs.dir }}
+        run: |
+          set -euo pipefail
+          
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "::warning::gradle-wrapper.jar tidak ditemukan, re-generating..."
+            
+            # Tentukan versi gradle yang cocok
+            GRADLE_VERSION="8.5"
+            
+            # Download gradle binary
+            echo "Downloading gradle-${GRADLE_VERSION}..."
+            curl -sL https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip \
+              -o /tmp/gradle.zip
+            
+            # Extract
+            unzip -q /tmp/gradle.zip -d /tmp/
+            
+            # Regenerate wrapper menggunakan gradle yang baru didownload
+            echo "Regenerating gradle wrapper..."
+            /tmp/gradle-${GRADLE_VERSION}/bin/gradle wrapper \
+              --gradle-version ${GRADLE_VERSION} \
+              --distribution-type bin
+            
+            # Cleanup
+            rm /tmp/gradle.zip
+            rm -rf /tmp/gradle-${GRADLE_VERSION}
+            
+            # Verify hasil
+            if [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+              echo "✓ gradle-wrapper.jar berhasil di-generate"
+            else
+              echo "::error::Gagal generate gradle-wrapper.jar"
+              exit 1
+            fi
+          else
+            echo "✓ gradle-wrapper.jar sudah ada"
+          fi
+
       - name: Build APK - Flutter (debug)
         if: needs.prepare.outputs.type == 'flutter' && github.event.inputs.build_type == 'debug'
         working-directory: ${{ needs.prepare.outputs.dir }}
