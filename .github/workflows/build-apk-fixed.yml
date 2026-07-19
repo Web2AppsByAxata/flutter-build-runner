@@ -195,6 +195,51 @@ jobs:
           echo "=== Isi local.properties ==="
           cat "$LOCAL_PROPS"
 
+      # ✅ NEW: Konfigurasi Gradle untuk meningkatkan heap memory
+      # Masalah: Default heap Gradle terlalu kecil untuk project besar,
+      # menyebabkan "Java heap space" error saat Jetify transform
+      - name: Tulis gradle.properties dengan heap config
+        run: |
+          set -euo pipefail
+          
+          WORK_DIR="${{ needs.prepare.outputs.dir }}"
+          GRADLE_PROPS=""
+          
+          # Tentukan path gradle.properties berdasarkan jenis project
+          if [ -f "$WORK_DIR/android/gradle.properties" ]; then
+            GRADLE_PROPS="$WORK_DIR/android/gradle.properties"
+          elif [ -f "$WORK_DIR/gradle.properties" ]; then
+            GRADLE_PROPS="$WORK_DIR/gradle.properties"
+          else
+            # Jika tidak ada, prioritas Flutter (ada android/ folder) atau root
+            if [ -d "$WORK_DIR/android" ]; then
+              GRADLE_PROPS="$WORK_DIR/android/gradle.properties"
+            else
+              GRADLE_PROPS="$WORK_DIR/gradle.properties"
+            fi
+          fi
+          
+          # Backup jika sudah ada
+          if [ -f "$GRADLE_PROPS" ]; then
+            cp "$GRADLE_PROPS" "$GRADLE_PROPS.backup"
+            echo "✓ Backup existing gradle.properties"
+          fi
+          
+          # Tambah/pastikan heap configuration
+          # -Xmx6g = 6GB heap untuk JVM, cukup untuk project besar
+          # -XX:+HeapDumpOnOutOfMemoryError = dump heap kalau OOM (untuk debugging)
+          {
+            echo ""
+            echo "# ====== JVM Heap Configuration (ditambah oleh CI/CD) ======"
+            echo "org.gradle.jvmargs=-Xmx6g -XX:+HeapDumpOnOutOfMemoryError"
+            echo "# ====== End Heap Configuration ======"
+          } >> "$GRADLE_PROPS"
+          
+          echo "✓ Updated: $GRADLE_PROPS"
+          echo ""
+          echo "=== Akhir gradle.properties ==="
+          tail -n 10 "$GRADLE_PROPS"
+
       # FIX: Ensure gradle-wrapper.jar exists - regenerate jika hilang
       # Masalah: gradle-wrapper.jar sering di-gitignore dan tidak ter-include
       # di dalam ZIP file dari release, sehingga gradlew tidak bisa berjalan.
@@ -242,16 +287,22 @@ jobs:
       - name: Build APK - Flutter (debug)
         if: needs.prepare.outputs.type == 'flutter' && github.event.inputs.build_type == 'debug'
         working-directory: ${{ needs.prepare.outputs.dir }}
+        env:
+          _JAVA_OPTIONS: "-Xmx6g"
         run: flutter build apk --debug
 
       - name: Build APK - Flutter (release)
         if: needs.prepare.outputs.type == 'flutter' && github.event.inputs.build_type != 'debug'
         working-directory: ${{ needs.prepare.outputs.dir }}
+        env:
+          _JAVA_OPTIONS: "-Xmx6g"
         run: flutter build apk --release --no-tree-shake-icons
 
       - name: Build APK - Native Gradle (debug)
         if: needs.prepare.outputs.type == 'native' && github.event.inputs.build_type == 'debug'
         working-directory: ${{ needs.prepare.outputs.dir }}
+        env:
+          _JAVA_OPTIONS: "-Xmx6g"
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
@@ -259,6 +310,8 @@ jobs:
       - name: Build APK - Native Gradle (release)
         if: needs.prepare.outputs.type == 'native' && github.event.inputs.build_type != 'debug'
         working-directory: ${{ needs.prepare.outputs.dir }}
+        env:
+          _JAVA_OPTIONS: "-Xmx6g"
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
